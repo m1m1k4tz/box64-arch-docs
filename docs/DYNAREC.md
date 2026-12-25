@@ -140,3 +140,27 @@ x86_64 guarantees Total Store Order (TSO), whereas ARM64, RV64, LA64, and PPC64L
    - Every 32-bit x86_64 GPR destination write must clear bits `[63:32]` (automatic with ARM64 `W`-register writes, **not** automatic on RV64, LA64, or PPC64LE where 32-bit ops sign-extend or preserve upper bits unless zero-extended via `zext.w` / `bstrpick.d` / `clrldi`, gated by `updateUpperLiveness` on RV64/LA64).
 4. **Control-Flow Joins & SIMD/x87 Cache State:**
    - Intra-block jump targets (`BARRIER_FLOAT` / `pred_sz > 1`) require compatible register-cache mappings across all incoming edges. Never allocate or evict an XMM/YMM/x87 slot conditionally in `PASS3` differently from `PASS1`, and always zero upper YMM lanes (`vmov`/`ymm_zero`) on VEX 128-bit instructions while preserving them on legacy SSE instructions.
+
+---
+
+## 7. RV64 RVV & `xtheadvector` Invariants (`src/dynarec/rv64/`)
+
+RV64 maintains paired scalar (`dynarec_rv64_*`) and vector (`dynarec_rv64_*_vector.c`) opcode tables plus a tracked `vtype`/`vl` state (`dyn->rvv` / `dyn->vector_eew`, `src/dynarec/rv64/dynarec_rv64_simd.c`, `rv64_emitter.h`):
+
+1. **Vector Configuration Tracking (`SET_ELEMENT_WIDTH` & `rvv_set_vl_for_width`):**
+   - `SET_ELEMENT_WIDTH(s1, sew)` expands to `dyn->vector_eew = rvv_set_vl_for_width(dyn, ninst, s1, sew, VECTOR_LMUL1, 16)` (128-bit XMM lane count = `16 >> sew`).
+   - `rvv_set_vl_for_width(dyn, ninst, s1, sew, lmul, bytes)` tracks the active `(sew, lmul, vl)` in `dyn->rvv` and elides redundant `VSETVLI`/`VSETIVLI` emissions when the configuration already matches (`VECTOR_SEWANY` reuses the current `sew` whenever `lmul` and `vl << sew == bytes` already match).
+   - **Invariant:** Never emit raw `VSETVLI`/`VSETIVLI` without updating `dyn->rvv` (or restoring it afterward), or subsequent `SET_ELEMENT_WIDTH` calls will falsely assume the old `vtype` is still live and silently compute with the wrong `SEW`/`VL`.
+   - For AVX 256-bit (`vex.l == 1`), callers pass `bytes = 16 << vex.l` and adjust `lmul` according to `cpuext.vlen` (`VLEN=128` requires `LMUL=2` for 256-bit YMM; `VLEN>=256` fits a full YMM in `LMUL=1`).
+2. **RVV 1.0 vs. `xtheadvector` (RVV 0.7.1) Divergences (`rv64_emitter.h:1595-1613`):**
+   - `xtheadvector` (T-Head C906/C910/C920) differs from ratified RVV 1.0 in several critical ways that emitters must guard with `cpuext.xtheadvector`:
+     - **No `vsetivli`, no fractional `LMUL` (`MF2`/`MF4`/`MF8`), no whole-register moves (`vmv1r.v`), no `vlm.v`/`vsm.v`, and no `vrgatherei16.vv`.**
+     - **`vta`/`vma` policy is fixed to `TAMU`** (cannot configure tail/mask undisturbed vs. agnostic independently).
+     - **Mask bit layout:** RVV 1.0 packs mask bits consecutively (`vl` bits in `v0`); `xtheadvector` spaces mask bits at `MLEN = SEW / LMUL` stride across `VLEN` (handled by `rvv_mask()` in `dynarec_rv64_simd.c:1319`).
+     - **Indexed load/store encoding & SEW == EEW rule:** `VLUXEI*`/`VSUXEI*` use distinct encodings under `cpuext.xtheadvector`, and `SEW` in `vtype` must match the load/store `EEW` for `xtheadvector` compatibility.
+     - **Overlap constraint:** Destination vector register cannot overlap source vector register groups for `vmadc`/`vmsbc` and widening/narrowing arithmetic.
+     - When an RVV 1.0 sequence relies on fractional `LMUL`, `vrgatherei16`, or RVV 1.0-only extensions, guard with `if (cpuext.xtheadvector) DEFAULT_VECTOR;` (or `return 0;`) so `xtheadvector` falls back cleanly to the scalar RV64 table.
+3. **Floating-Point Reductions (`VFREDOSUM_VS` vs. `VFREDUSUM_VS`):**
+   - `VFREDOSUM_VS` performs **ordered** left-to-right IEEE-754 floating-point summation (`(((s0 + v[0]) + v[1]) + ...)`), matching x86 `DPPS`/`DPPD`/`VDPPS` rounding and NaN/signed-zero propagation deterministically across every VLEN and microarchitecture.
+   - `VFREDUSUM_VS` permits **unordered** tree reduction, which can produce different ULP rounding or signed-zero results on different hardware implementations—use `VFREDOSUM_VS` whenever exact IEEE-754 x86 horizontal sum order matters (e.g., `VDPPS` in `dynarec_rv64_avx_66_0f3a_vector.c:833`), and note `dynarec_rv64_660f_vector.c:1746` currently uses `VFREDUSUM_VS` for SSE4.1 `DPPS`.
+
